@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,171 @@ def test_project_mode_accepts_cwd_project_and_open(tmp_path: Path) -> None:
     assert args.project_cwd == tmp_path
     assert args.project_name == "Demo App"
     assert args.open is True
+
+
+def test_runbook_parser_accepts_project_scoped_commands(tmp_path: Path) -> None:
+    update = build_parser().parse_args(
+        [
+            "runbook",
+            "update",
+            "--cwd",
+            str(tmp_path),
+            "--project",
+            "Demo App",
+            "--file",
+            str(tmp_path / "runbook.md"),
+            "--mode",
+            "replace",
+            "--source",
+            "agent",
+            "--summary",
+            "first deploy",
+        ]
+    )
+
+    assert update.cmd == "runbook"
+    assert update.runbook_cmd == "update"
+    assert update.runbook_cwd == tmp_path
+    assert update.runbook_project == "Demo App"
+    assert update.runbook_file == tmp_path / "runbook.md"
+    assert update.mode == "replace"
+    assert update.source == "agent"
+    assert update.summary == "first deploy"
+
+    export = build_parser().parse_args(
+        [
+            "runbook",
+            "export",
+            "--path",
+            "docs/workerbee-runbook.md",
+            "--overwrite",
+        ]
+    )
+
+    assert export.runbook_cmd == "export"
+    assert export.path == "docs/workerbee-runbook.md"
+    assert export.overwrite is True
+
+    imported = build_parser().parse_args(
+        [
+            "runbook",
+            "import",
+            "--path",
+            "docs/workerbee-runbook.md",
+            "--mode",
+            "append",
+        ]
+    )
+
+    assert imported.runbook_cmd == "import"
+    assert imported.path == "docs/workerbee-runbook.md"
+    assert imported.mode == "append"
+
+
+def test_runbook_update_cli_reads_file_content(tmp_path: Path, monkeypatch) -> None:
+    runbook_file = tmp_path / "runbook.md"
+    runbook_file.write_text("# Runbook\n\nUse validated path.\n", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    class FakeDaemon:
+        def __init__(self, **kwargs: object) -> None:
+            captured["init"] = kwargs
+
+        def project_runbook_update(self, **kwargs: object) -> dict[str, object]:
+            captured["update"] = kwargs
+            return {"ok": True, "project": kwargs["project"], "changed": True}
+
+    monkeypatch.setattr(cli, "WorkerBeeDaemon", FakeDaemon)
+
+    assert (
+        cli.main(
+            [
+                "--json",
+                "--state-root",
+                str(tmp_path / "state"),
+                "runbook",
+                "update",
+                "--cwd",
+                str(tmp_path),
+                "--project",
+                "Demo App",
+                "--file",
+                str(runbook_file),
+                "--mode",
+                "replace",
+                "--source",
+                "test",
+            ]
+        )
+        == 0
+    )
+
+    assert captured["init"]["default_project"] == "Demo App"
+    assert captured["update"]["project"] == "Demo App"
+    assert captured["update"]["content"] == "# Runbook\n\nUse validated path.\n"
+    assert captured["update"]["mode"] == "replace"
+    assert captured["update"]["source"] == "test"
+
+
+def test_logs_cli_accepts_mcp_style_profile_target(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeDaemon:
+        def __init__(self, **kwargs: object) -> None:
+            captured["init"] = kwargs
+
+        def profile_logs(self, **kwargs: object) -> dict[str, object]:
+            captured["profile_logs"] = kwargs
+            return {"ok": True, "stdout": "padawan logs\n"}
+
+    monkeypatch.setattr(cli, "WorkerBeeDaemon", FakeDaemon)
+    monkeypatch.setattr(cli, "ensure_containerd_privilege", lambda **_kwargs: {"ok": True})
+    monkeypatch.setattr(cli, "containerd_privilege_env", lambda _privilege: {})
+    monkeypatch.setattr(cli, "temporary_containerd_privilege_env", lambda _env: nullcontext())
+    monkeypatch.setattr(
+        cli,
+        "containerd_privilege_summary",
+        lambda _privilege: {"runtime": "containerd"},
+    )
+
+    rc = cli.main(
+        [
+            "--json",
+            "--state-root",
+            str(tmp_path),
+            "--project",
+            "Demo App",
+            "--runtime",
+            "containerd",
+            "logs",
+            "--target",
+            "profile",
+            "--app",
+            "padawan",
+            "--profile",
+            "k1s-dev-min-sqlite",
+            "--tail",
+            "120",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 0
+    assert payload["stdout"] == "padawan logs\n"
+    assert payload["containerd_privilege"] == {"runtime": "containerd"}
+    assert captured["init"]["default_project"] == "Demo App"
+    assert captured["profile_logs"] == {
+        "app": "padawan",
+        "project": "Demo App",
+        "profile": "k1s-dev-min-sqlite",
+        "namespace": None,
+        "tail": 120,
+    }
 
 
 def test_mcp_start_accepts_background_bind_flags(tmp_path: Path) -> None:
@@ -103,7 +269,24 @@ def test_ingress_ca_parser_accepts_output(tmp_path: Path) -> None:
 
     assert args.cmd == "ingress"
     assert args.ingress_cmd == "ca"
+    assert args.ca_action == "export"
     assert args.output == tmp_path / "workerbee-ca.crt"
+
+
+def test_ingress_ca_parser_accepts_regenerate() -> None:
+    args = build_parser().parse_args(
+        [
+            "ingress",
+            "ca",
+            "regenerate",
+            "--confirm-regenerate",
+        ]
+    )
+
+    assert args.cmd == "ingress"
+    assert args.ingress_cmd == "ca"
+    assert args.ca_action == "regenerate"
+    assert args.confirm_regenerate is True
 
 
 def test_config_set_parses_user_level_defaults(tmp_path: Path) -> None:
@@ -281,6 +464,49 @@ def test_ingress_ca_exports_ready_ca(tmp_path: Path, capsys) -> None:
     assert f"ca exported: {output}" in text
     assert f"ca source: {ca}" in text
     assert "ca url: http://ca.workerbee.home.arpa:19080/workerbee-ca.crt" in text
+
+
+def test_ingress_ca_regenerate_dispatches_to_daemon(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeDaemon:
+        def __init__(self, **kwargs: object) -> None:
+            captured["state_root"] = kwargs["state_root"]
+            captured["runtime"] = kwargs["runtime"]
+
+        def ingress_ca_regenerate(self, *, confirm: bool = False) -> dict[str, object]:
+            captured["confirm"] = confirm
+            return {
+                "ok": True,
+                "regenerated": True,
+                "old_ca_sha256": "old",
+                "new_ca_sha256": "new",
+            }
+
+    monkeypatch.setattr(cli, "WorkerBeeDaemon", FakeDaemon)
+
+    rc = cli.main(
+        [
+            "--json",
+            "--state-root",
+            str(tmp_path),
+            "ingress",
+            "ca",
+            "regenerate",
+            "--confirm-regenerate",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["regenerated"] is True
+    assert captured["state_root"] == tmp_path
+    assert captured["runtime"] == "docker"
+    assert captured["confirm"] is True
 
 
 def test_mcp_status_prints_ca_guidance_for_lan_mode(

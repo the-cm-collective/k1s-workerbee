@@ -36,6 +36,7 @@ KUBERNETES = "kubernetes"
 K8S_WORKLOAD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job"}
 K8S_NETWORK_KINDS = {"Service", "Ingress"}
 K8S_SUPPORTED_KINDS = K8S_WORKLOAD_KINDS | K8S_NETWORK_KINDS
+CADDY_SITE_LABEL_RE = re.compile(r"^\s*([^#\s{][^{]*)\{")
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,11 +357,7 @@ def collect_app_status(
         else []
     )
     if deleted_orphans:
-        deleted_keys = {
-            _workload_key(item)
-            for item in deleted_orphans
-            if item.get("ok")
-        }
+        deleted_keys = {_workload_key(item) for item in deleted_orphans if item.get("ok")}
         orphaned = [item for item in orphaned if _workload_key(item) not in deleted_keys]
     statuses: list[dict[str, Any]] = []
     wait_result: dict[str, Any] | None = None
@@ -915,7 +912,6 @@ def deploy_profile_stage(
         "SSL_CERT_FILE": str(connection["ca_bundle"]),
         "REQUESTS_CA_BUNDLE": str(connection["ca_bundle"]),
     }
-    ingress_sync = sync_ingress() if sync_ingress else None
     reset = (
         _delete_profile_stage_apps(
             supervisor=supervisor,
@@ -953,6 +949,11 @@ def deploy_profile_stage(
                     env_overrides=env_overrides,
                 )
             )
+    profile_workload_ingress = _write_profile_workload_ingress_sites(
+        supervisor=supervisor,
+        validation=validation,
+    )
+    ingress_sync = sync_ingress() if sync_ingress else None
     return {
         "ok": True,
         "target": "profile",
@@ -964,11 +965,208 @@ def deploy_profile_stage(
         "public_api_server": connection.get("public_api_server"),
         "urls": connection["urls"],
         "ca_bundle": connection["ca_bundle"],
+        "profile_workload_ingress": profile_workload_ingress,
         "ingress_sync": ingress_sync,
         "reset": reset,
         "validation": validation,
         "apply": results,
     }
+
+
+def _write_profile_workload_ingress_sites(
+    *,
+    supervisor: WorkerBeeSupervisor,
+    validation: dict[str, Any],
+) -> dict[str, Any]:
+    ingress = supervisor.ingress
+    if ingress is None:
+        return {"enabled": False, "routes": [], "urls": []}
+
+    site = ingress.sites_dir / "profile-workload.caddy"
+    routes = _profile_workload_ingress_routes(validation)
+    skipped_existing = _routes_with_existing_caddy_sites(
+        routes,
+        sites_dir=ingress.sites_dir,
+        exclude=site,
+    )
+    if skipped_existing:
+        skipped = {route["host"] for route in skipped_existing}
+        routes = [route for route in routes if route["host"] not in skipped]
+    if not routes:
+        removed = False
+        if site.exists():
+            site.unlink()
+            removed = True
+        return {
+            "enabled": True,
+            "routes": [],
+            "urls": [],
+            "site": str(site),
+            "removed": removed,
+            "skipped_existing": skipped_existing,
+        }
+
+    site.parent.mkdir(parents=True, exist_ok=True)
+    content = _render_profile_workload_caddy(routes, host_alias=ingress.host_alias)
+    written = not site.is_file() or site.read_text(encoding="utf-8") != content
+    if written:
+        site.write_text(content, encoding="utf-8")
+    return {
+        "enabled": True,
+        "routes": routes,
+        "urls": [ingress.url(route["host"], route["path"]) for route in routes],
+        "site": str(site),
+        "written": written,
+        "removed": False,
+        "skipped_existing": skipped_existing,
+    }
+
+
+def _profile_workload_ingress_routes(validation: dict[str, Any]) -> list[dict[str, Any]]:
+    routes: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for detail in validation.get("manifest_details") or []:
+        if not isinstance(detail, dict) or detail.get("input_kind") != NATIVE_K1S:
+            continue
+        manifest = Path(str(detail.get("path") or ""))
+        if not manifest.is_file():
+            continue
+        for doc in _load_yaml_documents(manifest.read_text(encoding="utf-8")):
+            if not isinstance(doc, dict) or _api_version(doc) != "ae.dev/v1alpha1":
+                continue
+            spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
+            ingress = spec.get("ingress") if isinstance(spec.get("ingress"), dict) else {}
+            host = _caddy_safe_host(str(ingress.get("host") or ""))
+            if not host:
+                continue
+            path = _caddy_safe_path(str(ingress.get("path") or "/"))
+            port = _profile_workload_service_port(spec)
+            if not port:
+                continue
+            key = (host, path, port)
+            if key in seen:
+                continue
+            seen.add(key)
+            routes.append({"host": host, "path": path, "port": port})
+    return routes
+
+
+def _profile_workload_service_port(spec: dict[str, Any]) -> int | None:
+    service = spec.get("service") if isinstance(spec.get("service"), dict) else {}
+    port = _positive_int(service.get("port"))
+    if port:
+        return port
+    ports = spec.get("ports") if isinstance(spec.get("ports"), list) else []
+    for item in ports:
+        if not isinstance(item, dict):
+            continue
+        port = _positive_int(item.get("containerPort") or item.get("port"))
+        if port:
+            return port
+    return None
+
+
+def _routes_with_existing_caddy_sites(
+    routes: list[dict[str, Any]],
+    *,
+    sites_dir: Path,
+    exclude: Path,
+) -> list[dict[str, Any]]:
+    if not routes:
+        return []
+    existing_hosts = _existing_caddy_site_hosts(sites_dir, exclude=exclude)
+    return [route for route in routes if route["host"] in existing_hosts]
+
+
+def _existing_caddy_site_hosts(sites_dir: Path, *, exclude: Path) -> set[str]:
+    hosts: set[str] = set()
+    if not sites_dir.exists():
+        return hosts
+    for path in sorted(sites_dir.glob("*.caddy")):
+        if path.resolve() == exclude.resolve():
+            continue
+        hosts.update(_caddy_site_hosts(path))
+    return hosts
+
+
+def _caddy_site_hosts(path: Path) -> set[str]:
+    hosts: set[str] = set()
+    brace_depth = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and brace_depth == 0:
+            match = CADDY_SITE_LABEL_RE.match(line)
+            if match:
+                hosts.update(
+                    _normalize_caddy_site_label(part) for part in match.group(1).split(",")
+                )
+        brace_depth += line.count("{") - line.count("}")
+        brace_depth = max(brace_depth, 0)
+    hosts.discard("")
+    return hosts
+
+
+def _normalize_caddy_site_label(label: str) -> str:
+    normalized = label.strip()
+    if "://" in normalized:
+        normalized = normalized.split("://", 1)[1]
+    if ":" in normalized and normalized.count(":") == 1:
+        normalized = normalized.rsplit(":", 1)[0]
+    return normalized.strip()
+
+
+def _render_profile_workload_caddy(
+    routes: list[dict[str, Any]],
+    *,
+    host_alias: str,
+) -> str:
+    blocks = ["# Generated by WorkerBee profile workload deploy."]
+    for route in routes:
+        host = route["host"]
+        path = route["path"]
+        upstream = f"{host_alias}:{route['port']}"
+        if path == "/":
+            blocks.append(
+                f"""https://{host} {{
+    header -Strict-Transport-Security
+    tls internal
+    reverse_proxy {upstream}
+}}"""
+            )
+            continue
+        matcher = path if path.endswith("*") else f"{path.rstrip('/')}/*"
+        blocks.append(
+            f"""https://{host} {{
+    header -Strict-Transport-Security
+    tls internal
+    handle_path {matcher} {{
+        reverse_proxy {upstream}
+    }}
+}}"""
+        )
+    return "\n\n".join(blocks).rstrip() + "\n"
+
+
+def _caddy_safe_host(value: str) -> str:
+    host = value.strip().lower()
+    if not host or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*[a-z0-9]", host):
+        return ""
+    return host
+
+
+def _caddy_safe_path(value: str) -> str:
+    path = value.strip() or "/"
+    if not path.startswith("/") or any(char in path for char in "{}\r\n"):
+        return "/"
+    return path
+
+
+def _positive_int(value: Any) -> int | None:
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return None
+    return port if 0 < port <= 65535 else None
 
 
 def _delete_profile_stage_apps(
@@ -1767,8 +1965,7 @@ def _validate_native_secret_refs(
                     "secret_ref": name,
                     "secret_path": str(secret_path),
                     "message": (
-                        "secretRef points to a plaintext file while secure defaults "
-                        "are enabled."
+                        "secretRef points to a plaintext file while secure defaults are enabled."
                     ),
                 }
             )
@@ -2047,7 +2244,7 @@ environment-specific Secret objects before applying those exports.
 Suggested command:
 
 ```bash
-{commands.get(fmt, '')}
+{commands.get(fmt, "")}
 ```
 """,
         encoding="utf-8",
