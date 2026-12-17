@@ -494,13 +494,16 @@ class GlobalIngress:
         containerd_bind = (
             f"default_bind {self.bind_host}" if self.runtime == CONTAINERD_RUNTIME else ""
         )
+        dashboard_host_alias = (
+            "host.lima.internal" if self.runtime == "podman" else self.host_alias
+        )
         ca_site = ""
         if self.exposure == INGRESS_EXPOSURE_LAN:
             ca_site = f"""
 http://{self.ca_host}:{self.ca_http_port} {{
     @workerbee_ca path /workerbee-ca.crt /workerbee-ca.sha256
     handle @workerbee_ca {{
-        reverse_proxy {self.host_alias}:{self.dashboard_port}
+        reverse_proxy {dashboard_host_alias}:{self.dashboard_port}
     }}
     respond "not found\\n" 404
 }}
@@ -511,7 +514,7 @@ http://{self.ca_host}:{self.ca_http_port} {{
     handle @workerbee_health {{
         respond "ok\\n" 200
     }}
-    reverse_proxy {self.host_alias}:{self.dashboard_port}
+    reverse_proxy {dashboard_host_alias}:{self.dashboard_port}
 """
         else:
             dashboard_handlers = """

@@ -55,3 +55,6 @@ rosenpass-status.json
 artifacts/
 runs/
 scripts/dev/*.bak.*
+
+# local MCP config holds a live kepmeil token — never commit
+.mcp.json
